@@ -14,14 +14,16 @@ const version = require('../package.json').version;
 const appIcon = new QIcon(resolve(__dirname, 'assets/app_icon.png'))
 
 var keyLights = []
+var lightFinder = null
+var discoveryRefreshInterval = null
 
 
 function checkVersion() {
-  axios.get('https://api.github.com/repos/justinforlenza/keylight-control/releases/latest').then(response => {
+  axios.get('https://api.github.com/repos/SkyRexDev/keylight-control/releases/latest').then(response => {
     const latestVersion = response.data.tag_name.replace('v', '').split('.')
     const currentVersion = version.split('.')
 
-    for(let [value, index] of currentVersion.entries())  {
+    for (let [value, index] of currentVersion.entries()) {
       if (value < latestVersion[index]) {
         const messageBox = new QMessageBox()
 
@@ -31,19 +33,19 @@ function checkVersion() {
 
         messageBox.setText('A new version of Keylight Controller is avaliable!')
         messageBox.setInformativeText(`Key Controller ${response.data.tag_name.replace('v', '')} is now avaliable—you have ${version.replace('v')}. Would you like to download it now?`)
-        
+
 
         const downloadButton = new QPushButton()
         downloadButton.setText('Download Now')
         downloadButton.addEventListener('clicked', () => {
-          open('https://github.com/justinforlenza/keylight-control/releases/latest')
+          open('https://github.com/SkyRexDev/keylight-control/releases/latest')
         })
 
         messageBox.addButton(downloadButton, ButtonRole.AcceptRole)
 
         const cancelButton = new QPushButton()
         cancelButton.setText('Remind me Later')
-        
+
         messageBox.addButton(cancelButton, ButtonRole.RejectRole)
 
         messageBox.exec()
@@ -100,6 +102,11 @@ function createTrayIcon() {
     `
     if (process.platform === 'linux' || activationReason === QSystemTrayIconActivationReason.DoubleClick) {
       keyLights.forEach(keyLight => keyLight.getLightInfo())
+      // Force device discovery refresh when opening app
+      if (lightFinder) {
+        lightFinder.stop()
+      }
+      startDeviceDiscovery()
       if (global.win.isVisible()) {
         global.win.activateWindow()
       } else {
@@ -114,7 +121,7 @@ function createTrayIcon() {
   infoAction.setText(`Keylight Controller v${version}`)
 
   infoAction.setEnabled(false)
-  
+
   menu.addAction(infoAction)
 
   const seperator = new QAction()
@@ -141,17 +148,17 @@ function createTrayIcon() {
   quitAction.addEventListener('triggered', () => {
     process.exit(22)
   })
-  
+
   menu.addAction(quitAction)
 
 
   tray.show()
-  
+
   global.tray = tray
 }
 
 
-function createMainWindow () {
+function createMainWindow() {
   const win = new QMainWindow()
 
 
@@ -169,13 +176,32 @@ function createMainWindow () {
 
   // view.layout.addWidget(createHeaderWidget())
 
-  const lightFinder = bonjour.find({ type: 'elg' })
+  // Function to start/restart device discovery
+  function startDeviceDiscovery() {
+    // Stop previous finder if exists
+    if (lightFinder) {
+      lightFinder.stop()
+    }
 
-  lightFinder.on('up', light => {
-    var keyLight = new KeyLight(light.referer.address, light.name)
-    view.layout.addWidget(keyLight.widget)
-    keyLights.push(keyLight)
-  })
+    lightFinder = bonjour.find({ type: 'elg' })
+
+    lightFinder.on('up', light => {
+      // Check if device already exists
+      if (!keyLights.find(kl => kl.ip === light.referer.address)) {
+        var keyLight = new KeyLight(light.referer.address, light.name)
+        view.layout.addWidget(keyLight.widget)
+        keyLights.push(keyLight)
+      }
+    })
+  }
+
+  // Start initial discovery
+  startDeviceDiscovery()
+
+  // Refresh discovery every 30 seconds to catch devices
+  discoveryRefreshInterval = setInterval(() => {
+    startDeviceDiscovery()
+  }, 30000)
 
   scrollArea.setWidget(view)
 
