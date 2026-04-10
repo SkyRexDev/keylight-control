@@ -1,21 +1,19 @@
 const { resolve } = require('path')
 
-const { QMainWindow, QWidget, QApplication, FlexLayout, QIcon, QSystemTrayIcon, QMenu, QAction, WindowType, QSystemTrayIconActivationReason, QScrollArea, QPushButton, ButtonRole, QMessageBox } = require("@nodegui/nodegui");
+const { QMainWindow, QWidget, QApplication, QBoxLayout, Direction, QIcon, QSystemTrayIcon, QMenu, QAction, WindowType, QSystemTrayIconActivationReason, QScrollArea, QPushButton, ButtonRole, QMessageBox } = require("@nodegui/nodegui");
 
-const bonjour = require('bonjour')()
-const axios = require('axios').default
+const axios = require('axios')
 const open = require('open')
+const { spawn } = require('child_process')
 
 const KeyLight = require('./keylight')
-
-
 const version = require('../package.json').version;
-
 const appIcon = new QIcon(resolve(__dirname, 'assets/app_icon.png'))
 
 var keyLights = []
-var lightFinder = null
-var discoveryRefreshInterval = null
+var deviceViewLayout = null
+var deviceView = null
+var healthCheckInterval = null
 
 
 function checkVersion() {
@@ -56,39 +54,154 @@ function checkVersion() {
 }
 
 
-// function createHeaderWidget() {
-//   const headerWidget = new QWidget()
+// Add a discovered device to the UI
+function addDevice(name, ip) {
+  // Check if device already exists
+  if (keyLights.find(kl => kl.ip === ip)) return
 
-//   headerWidget.setObjectName('headerWidget')
-//   headerWidget.setLayout(new FlexLayout())
+  console.log(`[Discovery] Found: ${name} at ${ip}`)
 
-//   // const headerTitle = new QLabel()
-//   // headerTitle.setObjectName('headerTitle')
-//   // headerTitle.setText('Keylight Control')
-//   // headerWidget.layout.addWidget(headerTitle)
+  var keyLight = new KeyLight(ip, name)
+  if (deviceViewLayout) {
+    // Insert widget before the stretch (at index = current widget count)
+    deviceViewLayout.insertWidget(keyLights.length, keyLight.widget)
+    keyLight.widget.show()
+    if (deviceView) {
+      deviceView.update()
+    }
+  }
+  keyLights.push(keyLight)
+}
 
-//   headerWidget.setStyleSheet(`
-//     #headerTitle {
-//       font-size: 14px;
-//       color: white;
-//     }
+// Remove a device from the UI
+function removeDevice(name) {
+  const index = keyLights.findIndex(kl => kl.name === name)
+  if (index === -1) return
 
-//     #headerWidget {
-//       flex-direction: 'row';
-//       padding: 10px;
-//       align-items: 'center';
-//       justify-content: 'space-around';
-//       background-color: #525252;
-//     }
-//   `)
+  console.log(`[Discovery] Lost: ${name}`)
 
-//   return headerWidget
-// }
+  const keyLight = keyLights[index]
+  if (deviceViewLayout) {
+    deviceViewLayout.removeWidget(keyLight.widget)
+    keyLight.widget.close()
+    if (deviceView) {
+      deviceView.update()
+    }
+  }
+  keyLights.splice(index, 1)
+}
+
+// Health check to detect disconnected devices
+function startHealthCheck() {
+  console.log('[Health] Starting health check (every 10 seconds)...')
+
+  healthCheckInterval = setInterval(async () => {
+    if (keyLights.length === 0) {
+      return
+    }
+
+    console.log(`[Health] Checking ${keyLights.length} device(s)...`)
+
+    for (const keyLight of [...keyLights]) {
+      try {
+        console.log(`[Health] Pinging ${keyLight.name} at ${keyLight.ip}...`)
+        await axios.get(`http://${keyLight.ip}:9123/elgato/lights`, {
+          timeout: 3000
+        })
+        console.log(`[Health] ${keyLight.name} is alive`)
+      } catch (err) {
+        console.log(`[Health] ${keyLight.name} not responding (${err.code || err.message}), removing...`)
+        removeDevice(keyLight.name)
+      }
+    }
+  }, 10000) // Check every 10 seconds
+}
+
+// Parse avahi-browse output line (parseable format with -p flag)
+// Format: =;interface;protocol;name;type;domain;hostname;address;port;txt (added)
+// Format: -;interface;protocol;name;type;domain (removed)
+function parseAvahiLine(line) {
+  const parts = line.split(';')
+  if (parts.length < 6) return null
+
+  const protocol = parts[2]  // IPv4 or IPv6
+  if (protocol !== 'IPv4') return null  // Only use IPv4
+
+  if (parts[0] === '=') {
+    // Device added
+    if (parts.length < 9) return null
+    return {
+      action: 'add',
+      name: parts[3].replace(/\\032/g, ' '),  // Unescape spaces
+      ip: parts[7],
+      port: parseInt(parts[8], 10)
+    }
+  } else if (parts[0] === '-') {
+    // Device removed - we need to match by name since IP is not in this message
+    return {
+      action: 'remove',
+      name: parts[3].replace(/\\032/g, ' ')
+    }
+  }
+
+  return null
+}
+
+// Keep avahi-browse running continuously in the background
+let avahiProcess = null
+
+// Function to start device discovery using avahi-browse in continuous mode
+function startDeviceDiscovery() {
+  console.log('[Discovery] Starting continuous avahi-browse listener...')
+
+  // Run avahi-browse without -t flag to keep it running
+  // -p: parseable output, -r: resolve
+  avahiProcess = spawn('avahi-browse', ['-rp', '_elg._tcp'], {
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+
+  // Process output line by line as it arrives
+  let buffer = ''
+  avahiProcess.stdout.on('data', (data) => {
+    buffer += data.toString()
+    const lines = buffer.split('\n')
+
+    // The last element in the array is potentially an incomplete line.
+    // We pop it from the array and store it back in the buffer to be
+    // prepended to the next chunk of data.
+    buffer = lines.pop() || ''
+
+    // Process complete lines
+    for (const line of lines) {
+      const event = parseAvahiLine(line)
+      if (event) {
+        if (event.action === 'add') {
+          addDevice(event.name, event.ip)
+        } else if (event.action === 'remove') {
+          removeDevice(event.name)
+        }
+      }
+    }
+  })
+
+  avahiProcess.stderr.on('data', (data) => {
+    console.error('[avahi] Error:', data.toString().trim())
+  })
+
+  avahiProcess.on('close', (code) => {
+    console.error(`[avahi] Process exited with code ${code}`)
+  })
+
+  avahiProcess.on('error', (err) => {
+    console.error('[avahi] Failed to start:', err.message)
+    console.error('[avahi] Make sure avahi-utils is installed: sudo apt install avahi-utils')
+  })
+
+  console.log('[Discovery] Listening for Elgato Keylights...')
+}
+
 
 function createTrayIcon() {
-  `
-  Create and Configure  System Tray Icon
-  `
   const icon = new QIcon(resolve(__dirname, 'assets/bulb.png'))
   icon.setIsMask(true)
   const tray = new QSystemTrayIcon()
@@ -97,16 +210,8 @@ function createTrayIcon() {
   tray.setIcon(icon)
 
   tray.addEventListener('activated', (activationReason) => {
-    `
-    If tray icon is double clicked open the application-
-    `
     if (process.platform === 'linux' || activationReason === QSystemTrayIconActivationReason.DoubleClick) {
       keyLights.forEach(keyLight => keyLight.getLightInfo())
-      // Force device discovery refresh when opening app
-      if (lightFinder) {
-        lightFinder.stop()
-      }
-      startDeviceDiscovery()
       if (global.win.isVisible()) {
         global.win.activateWindow()
       } else {
@@ -146,7 +251,13 @@ function createTrayIcon() {
   quitAction.setText('Quit')
 
   quitAction.addEventListener('triggered', () => {
-    process.exit(22)
+    if (avahiProcess) {
+      avahiProcess.kill()
+    }
+    if (healthCheckInterval) {
+      clearInterval(healthCheckInterval)
+    }
+    global.app.quit()
   })
 
   menu.addAction(quitAction)
@@ -161,7 +272,6 @@ function createTrayIcon() {
 function createMainWindow() {
   const win = new QMainWindow()
 
-
   win.setWindowTitle('Keylight Control')
   win.setFixedSize(400, 200)
   win.setInlineStyle(`background-image: url(${resolve(__dirname, 'assets/bg.png')});`)
@@ -169,39 +279,19 @@ function createMainWindow() {
   const scrollArea = new QScrollArea()
   scrollArea.setInlineStyle('flex: 1;')
   scrollArea.setInlineStyle('background-color: rgba(0,0,0,0);')
+  scrollArea.setWidgetResizable(true)
 
   const view = new QWidget();
-  view.setLayout(new FlexLayout());
-  view.setInlineStyle(`align-content: stretch; flex-direction: column; background-color: rgba(0,0,0,0);`)
+  const viewLayout = new QBoxLayout(Direction.TopToBottom);
+  view.setLayout(viewLayout);
+  view.setInlineStyle(`background-color: rgba(0,0,0,0);`)
 
-  // view.layout.addWidget(createHeaderWidget())
+  // Add stretch at the end to prevent widgets from expanding
+  viewLayout.addStretch(1)
 
-  // Function to start/restart device discovery
-  function startDeviceDiscovery() {
-    // Stop previous finder if exists
-    if (lightFinder) {
-      lightFinder.stop()
-    }
-
-    lightFinder = bonjour.find({ type: 'elg' })
-
-    lightFinder.on('up', light => {
-      // Check if device already exists
-      if (!keyLights.find(kl => kl.ip === light.referer.address)) {
-        var keyLight = new KeyLight(light.referer.address, light.name)
-        view.layout.addWidget(keyLight.widget)
-        keyLights.push(keyLight)
-      }
-    })
-  }
-
-  // Start initial discovery
-  startDeviceDiscovery()
-
-  // Refresh discovery every 30 seconds to catch devices
-  discoveryRefreshInterval = setInterval(() => {
-    startDeviceDiscovery()
-  }, 30000)
+  // Store layout and view globally for device discovery
+  deviceViewLayout = viewLayout
+  deviceView = view
 
   scrollArea.setWidget(view)
 
@@ -210,9 +300,8 @@ function createMainWindow() {
   win.setWindowFlag(WindowType.WindowMinimizeButtonHint, false)
   win.setWindowIcon(appIcon)
 
-  // win.show()
-
   global.win = win
+  win.show()  // Show window automatically on startup
 }
 
 
@@ -224,6 +313,12 @@ function main() {
 
   createTrayIcon()
   createMainWindow()
+
+  // Start device discovery after window is created
+  startDeviceDiscovery()
+
+  // Start health check to detect disconnected devices
+  startHealthCheck()
 }
 
 
